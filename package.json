@@ -1,0 +1,15 @@
+{
+  "name": "perang-babi-short",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Vertical 2.5D animated cartoon short (1080x1920, 30 fps) rendered via Three.js + Playwright on GitHub Actions",
+  "scripts": {
+    "render": "node tools/render.mjs",
+    "stills": "node tools/render.mjs --stills"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0",
+    "three": "^0.160.0"
+  }
+}
