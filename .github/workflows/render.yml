@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Render mode (stills = fast preview contact sheet, full = complete MP4 video)"
+        description: "Render mode (stills = preview cepat, full = video MP4 lengkap)"
         required: true
         default: "full"
         type: choice
@@ -12,163 +12,321 @@ on:
           - stills
           - full
       title:
-        description: "Output MP4 filename (without extension)"
+        description: "Nama file MP4 hasil render (tanpa .mp4)"
         required: false
         default: "perang-babi-short"
         type: string
 
 jobs:
-  prepare-audio:
-    name: Timing & Audio Mix
+  prepare:
+    name: Build Files, Timing & Audio Mix
     runs-on: ubuntu-latest
     outputs:
       total_frames: ${{ steps.timing.outputs.total_frames }}
       duration: ${{ steps.timing.outputs.duration }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install ffmpeg & Python deps
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
-          pip install -r requirements.txt
-
-      - name: Compute timing & phrases
-        id: timing
-        run: |
-          python3 tools/timing.py voice/perang_babi_voiceover.wav script.txt --out work
-          TOTAL=$(python3 -c "import json; d=json.load(open('work/phrases.json')); print(d['total_frames'])")
-          DUR=$(python3 -c "import json; d=json.load(open('work/phrases.json')); print(f\"{d['duration']:.2f}\")")
-          echo "total_frames=$TOTAL" >> $GITHUB_OUTPUT
-          echo "duration=$DUR" >> $GITHUB_OUTPUT
-          echo "Total frames: $TOTAL (${DUR}s)"
-
-      - name: Synthesize music & SFX stems
-        run: python3 tools/audio.py work/phrases.json --out work
-
-      - name: Mix audio (music -6.0 dB gated RMS vs voice)
-        run: python3 tools/mix.py voice/perang_babi_voiceover.wav work/music.wav work/sfx.wav --out work/mix.wav
-
-      - name: Upload audio & timing artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: work-audio
-          path: |
-            work/phrases.json
-            work/music.wav
-            work/sfx.wav
-            work/mix.wav
-
-  render-stills:
-    name: Render Preview Contact Sheet
-    needs: prepare-audio
-    if: ${{ github.event.inputs.mode == 'stills' }}
-    runs-on: ubuntu-latest
-    steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: work-audio
-          path: work
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install dependencies
-        run: |
-          npm ci || npm install
-          npx playwright install chromium
-          npx playwright install-deps chromium
-          pip install -r requirements.txt
-      - name: Render keyframe stills
-        run: node tools/render.mjs --out stills --stills
-      - name: Build contact sheet
-        run: python3 tools/sheet.py stills out/stills_sheet.jpg
-      - name: Upload preview sheet
-        uses: actions/upload-artifact@v4
-        with:
-          name: preview-stills-sheet
-          path: out/stills_sheet.jpg
 
-  render-chunks:
-    name: Render Frames (Shard ${{ matrix.shard }}/4)
-    needs: prepare-audio
-    if: ${{ github.event.inputs.mode != 'stills' }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: work-audio
-          path: work
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install Node & Chromium dependencies
+      - name: Generate web/ and tools/ files
         run: |
-          npm ci || npm install
-          npx playwright install chromium
-          npx playwright install-deps chromium
-      - name: Render shard frames
-        env:
-          TOTAL: ${{ needs.prepare-audio.outputs.total_frames }}
-          SHARD: ${{ matrix.shard }}
-          SHARDS: "4"
-        run: |
-          START=$(( TOTAL * SHARD / SHARDS ))
-          END=$(( TOTAL * (SHARD + 1) / SHARDS - 1 ))
-          echo "Rendering shard $SHARD: frames $START..$END (of $TOTAL)"
-          node tools/render.mjs --out frames --range "${START}-${END}"
-      - name: Upload frame shard
-        uses: actions/upload-artifact@v4
-        with:
-          name: frames-shard-${{ matrix.shard }}
-          path: frames/*.jpg
-          retention-days: 1
+          mkdir -p web tools work
 
-  encode-video:
-    name: Assemble & Encode Final MP4
-    needs: [prepare-audio, render-chunks]
-    if: ${{ github.event.inputs.mode != 'stills' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: work-audio
-          path: work
-      - name: Download all frame shards
-        uses: actions/download-artifact@v4
-        with:
-          pattern: frames-shard-*
-          merge-multiple: true
-          path: frames
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install ffmpeg & Python deps
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
-          pip install -r requirements.txt
-      - name: Encode MP4 & generate QA contact sheet
-        run: bash tools/finish.sh "${{ github.event.inputs.title || 'perang-babi-short' }}"
-      - name: Upload final MP4 & QA sheet
-        uses: actions/upload-artifact@v4
-        with:
-          name: final-video
-          path: |
-            out/*.mp4
-            out/qa_sheet.jpg
+          cat << 'EOF' > tools/timing.py
+          import argparse, json, os, re, subprocess, wave
+          import numpy as np
+
+          def load_wav_mono(path, target_sr=16000):
+              tmp = path + ".tmp16k.wav"
+              subprocess.run(["ffmpeg", "-y", "-i", path, "-ac", "1", "-ar", str(target_sr), "-c:a", "pcm_s16le", tmp],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+              with wave.open(tmp, "rb") as wf:
+                  sr, raw = wf.getframerate(), wf.readframes(wf.getnframes())
+              os.remove(tmp)
+              return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0, sr
+
+          def count_syllables(text):
+              return max(1, len(re.findall(r"[aiueoyAIUEOY]+", text)))
+
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument("audio")
+              ap.add_argument("script")
+              ap.add_argument("--out", default="work")
+              ap.add_argument("--fps", type=int, default=30)
+              args = ap.parse_args()
+              os.makedirs(args.out, exist_ok=True)
+              samples, sr = load_wav_mono(args.audio, 16000)
+              duration = len(samples) / sr
+              total_frames = int(round(duration * args.fps))
+              with open(args.script, "r", encoding="utf-8") as f:
+                  lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+              weights = np.array([count_syllables(ln) for ln in lines], dtype=np.float64)
+              total_w = float(weights.sum())
+              phrases, cum = [], 0.0
+              for i, (ln, w) in enumerate(zip(lines, weights)):
+                  t0 = (cum / total_w) * duration
+                  cum += w
+                  t1 = (cum / total_w) * duration
+                  phrases.append({"index": i, "text": ln, "start": round(t0, 3), "end": round(t1, 3),
+                                  "start_frame": int(round(t0 * args.fps)),
+                                  "end_frame": min(total_frames - 1, int(round(t1 * args.fps)))})
+              with open(os.path.join(args.out, "phrases.json"), "w", encoding="utf-8") as f:
+                  json.dump({"duration": round(duration, 4), "fps": args.fps, "total_frames": total_frames, "phrases": phrases}, f, ensure_ascii=False, indent=2)
+              print(f"duration={duration:.2f}s total_frames={total_frames}")
+
+          if __name__ == "__main__":
+              main()
+          EOF
+
+          cat << 'EOF' > tools/audio.py
+          import argparse, json, os, wave
+          import numpy as np
+
+          SR = 24000
+          def write_wav(path, data):
+              pcm = (np.clip(data, -1.0, 1.0) * 32767.0).astype(np.int16)
+              with wave.open(path, "wb") as wf:
+                  wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(SR); wf.writeframes(pcm.tobytes())
+          def add_at(buf, t, sig):
+              i0 = int(round(t * SR))
+              if 0 <= i0 < len(buf):
+                  i1 = min(len(buf), i0 + len(sig))
+                  buf[i0:i1] += sig[:i1 - i0]
+          def env(n, d):
+              return np.exp(-np.arange(n, dtype=np.float32) / SR * d)
+          def kick():
+              n = int(0.18 * SR); t = np.arange(n, dtype=np.float32) / SR
+              return np.sin(2 * np.pi * np.cumsum(135.0 * np.exp(-t * 22.0) + 42.0) / SR) * env(n, 16.0) * 0.9
+          def snare():
+              n = int(0.11 * SR)
+              return np.random.default_rng(7).standard_normal(n).astype(np.float32) * env(n, 28.0) * 0.42
+          def bass(freq, dur=0.28):
+              n = int(dur * SR); t = np.arange(n, dtype=np.float32) / SR
+              return (0.65 * np.sin(2 * np.pi * freq * t) + 0.25 * np.sin(4 * np.pi * freq * t)) * env(n, 7.5) * 0.55
+          def brass(freq, dur=0.22):
+              n = int(dur * SR); t = np.arange(n, dtype=np.float32) / SR
+              return (0.55 * np.sin(2 * np.pi * freq * t) + 0.3 * np.sin(4 * np.pi * freq * t)) * np.minimum(1.0, t / 0.02) * np.minimum(1.0, (dur - t) / 0.05) * 0.32
+          def bang(dur=0.45):
+              n = int(dur * SR); t = np.arange(n, dtype=np.float32) / SR
+              noise = np.random.default_rng(42).standard_normal(n).astype(np.float32) * env(n, 9.5)
+              boom = np.sin(2 * np.pi * (95.0 * np.exp(-t * 10.0) + 32.0) * t) * env(n, 8.0)
+              return (0.65 * noise + 0.75 * boom) * 0.9
+          def ting(freq=1175.0, dur=0.45):
+              n = int(dur * SR); t = np.arange(n, dtype=np.float32) / SR
+              return (np.sin(2 * np.pi * freq * t) + 0.35 * np.sin(2 * np.pi * freq * 2 * t)) * env(n, 6.5) * 0.5
+          def oink(dur=0.24):
+              n = int(dur * SR); t = np.arange(n, dtype=np.float32) / SR
+              f = 220.0 + 110.0 * np.sin(np.pi * t / dur) + 25.0 * np.sin(2 * np.pi * 24.0 * t)
+              return np.tanh(1.8 * np.sin(2 * np.pi * np.cumsum(f) / SR)) * np.sin(np.pi * t / dur) * 0.38
+          def sting(dur=1.6):
+              n = int(dur * SR); t = np.arange(n, dtype=np.float32) / SR
+              return (0.5 * np.sin(2 * np.pi * 82.4 * t) + 0.35 * np.sin(2 * np.pi * 123.5 * t) + 0.25 * np.sin(2 * np.pi * 164.8 * t)) * env(n, 2.2) * 0.8
+          def boing(dur=0.55):
+              n = int(dur * SR); t = np.arange(n, dtype=np.float32) / SR
+              f = 210.0 + 85.0 * np.sin(2 * np.pi * 9.0 * t) * np.exp(-t * 2.5)
+              return np.sin(2 * np.pi * np.cumsum(f) / SR) * env(n, 4.2) * 0.45
+
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument("phrases_json")
+              ap.add_argument("--out", default="work")
+              args = ap.parse_args()
+              dur = float(json.load(open(args.phrases_json))["duration"])
+              stop_at = max(0.0, dur - 3.6)
+              music = np.zeros(int(np.ceil(dur * SR)), dtype=np.float32)
+              sfx = np.zeros_like(music)
+              beat = 60.0 / 116.0
+              bseq = [130.8, 98.0, 130.8, 110.0, 146.8, 98.0, 130.8, 98.0]
+              lseq = [261.6, 329.6, 392.0, 329.6, 349.2, 329.6, 293.7, 246.9]
+              k, s = kick(), snare()
+              t, step = 0.0, 0
+              while t < min(stop_at, dur):
+                  add_at(music, t, k if step % 2 == 0 else s)
+                  add_at(music, t, bass(bseq[step % len(bseq)], beat * 0.72))
+                  if step % 2 == 0:
+                      add_at(music, t + beat * 0.5, brass(lseq[(step // 2) % len(lseq)], beat * 0.45))
+                  t += beat; step += 1
+              for ct, cs in [(0.5, oink()), (5.5, oink()), (16.8, oink()), (22.4, bang()), (25.2, ting(1046.5)),
+                             (28.3, ting(1568.0)), (32.5, sting(0.7)), (41.2, bang(0.55)), (50.5, boing()),
+                             (56.5, sting(0.8)), (67.2, ting(784.0)), (max(0.0, dur - 2.6), sting(1.7))]:
+                  add_at(sfx, ct, cs)
+              os.makedirs(args.out, exist_ok=True)
+              write_wav(os.path.join(args.out, "music.wav"), music)
+              write_wav(os.path.join(args.out, "sfx.wav"), sfx)
+
+          if __name__ == "__main__":
+              main()
+          EOF
+
+          cat << 'EOF' > tools/mix.py
+          import argparse, os, subprocess, wave
+          import numpy as np
+          SR = 24000
+          def load_mono(path):
+              tmp = path + ".mixtmp.wav"
+              subprocess.run(["ffmpeg", "-y", "-i", path, "-ac", "1", "-ar", str(SR), "-c:a", "pcm_s16le", tmp],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+              with wave.open(tmp, "rb") as wf: raw = wf.readframes(wf.getnframes())
+              os.remove(tmp)
+              return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+          def gated_rms(sig):
+              win = int(0.05 * SR); n = len(sig) // win
+              if n < 1: return float(np.sqrt(np.mean(sig ** 2) + 1e-12))
+              rms = np.sqrt(np.mean(sig[:n * win].reshape(n, win) ** 2, axis=1) + 1e-12)
+              thr = max(1e-5, float(np.max(rms)) * (10 ** (-35.0 / 20.0)))
+              act = rms[rms >= thr]
+              return float(np.sqrt(np.mean(act ** 2))) if len(act) else float(np.mean(rms))
+          def write_wav(path, sig):
+              pcm = (np.clip(sig, -0.999, 0.999) * 32767.0).astype(np.int16)
+              with wave.open(path, "wb") as wf:
+                  wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(SR); wf.writeframes(pcm.tobytes())
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument("voice"); ap.add_argument("music"); ap.add_argument("sfx")
+              ap.add_argument("--out", default="work/mix.wav")
+              args = ap.parse_args()
+              v, m, s = load_mono(args.voice), load_mono(args.music), load_mono(args.sfx)
+              n = len(v)
+              m = np.pad(m, (0, max(0, n - len(m))))[:n]
+              s = np.pad(s, (0, max(0, n - len(s))))[:n]
+              vr, vp = gated_rms(v), float(np.max(np.abs(v)) + 1e-12)
+              ms = m * (0.5 * vr / (gated_rms(m) + 1e-12))
+              ss = np.clip(s * (0.5 * vr / (gated_rms(s) + 1e-12)), -0.7 * vp, 0.7 * vp)
+              mix = v + ms + ss
+              pk = float(np.max(np.abs(mix)) + 1e-12)
+              if pk > 0.95: mix *= 0.95 / pk
+              write_wav(args.out, mix)
+              print(f"Music vs voice: {20*np.log10((gated_rms(ms)+1e-12)/vr):.2f} dB")
+          if __name__ == "__main__":
+              main()
+          EOF
+
+          cat << 'EOF' > tools/sheet.py
+          import glob, math, os, sys
+          from PIL import Image, ImageDraw
+          img_dir, out_jpg = sys.argv[1], sys.argv[2]
+          files = sorted(glob.glob(os.path.join(img_dir, "*.jpg")))
+          if len(files) > 16:
+              files = [files[int(round(i * (len(files) - 1) / 15))] for i in range(16)]
+          cols, rows = 4, math.ceil(len(files) / 4)
+          tw, th = 270, 480
+          sheet = Image.new("RGB", (cols * tw, rows * th), (18, 16, 24))
+          d = ImageDraw.Draw(sheet)
+          for i, p in enumerate(files):
+              im = Image.open(p).convert("RGB").resize((tw, th), Image.Resampling.LANCZOS)
+              x, y = (i % cols) * tw, (i // cols) * th
+              sheet.paste(im, (x, y))
+              d.rectangle([x+6, y+6, x+120, y+26], fill=(0,0,0))
+              d.text((x+12, y+10), os.path.basename(p), fill=(255,255,255))
+          os.makedirs(os.path.dirname(out_jpg) or ".", exist_ok=True)
+          sheet.save(out_jpg, quality=90)
+          EOF
+
+          cat << 'EOF' > tools/render.mjs
+          import http from "http";
+          import fs from "fs";
+          import path from "path";
+          import { chromium } from "playwright";
+          const args = process.argv.slice(2);
+          const getArg = (k, d) => { const i = args.indexOf(k); return i >= 0 && args[i+1] ? args[i+1] : d; };
+          const outDir = getArg("--out", "frames");
+          const stills = args.includes("--stills");
+          const range = getArg("--range", "");
+          const meta = JSON.parse(fs.readFileSync("work/phrases.json", "utf8"));
+          const total = Number(meta.total_frames);
+          let frames = [];
+          if (stills) {
+            frames = [90,310,530,690,825,985,1110,1255,1420,1590,1770,1935,2125,2345].filter(f => f < total);
+          } else if (range.includes("-")) {
+            const [a, b] = range.split("-").map(Number);
+            for (let f = a; f <= Math.min(b, total - 1); f++) frames.push(f);
+          } else {
+            for (let f = 0; f < total; f++) frames.push(f);
+          }
+          fs.mkdirSync(outDir, { recursive: true });
+          const MIME = { ".html": "text/html", ".js": "application/javascript", ".mjs": "application/javascript" };
+          const server = http.createServer((req, res) => {
+            const u = (req.url || "/").split("?")[0];
+            const fp = u.startsWith("/vendor/three/")
+              ? path.join(path.resolve("node_modules/three/build"), u.replace("/vendor/three/", ""))
+              : path.join(path.resolve("web"), u === "/" ? "index.html" : u);
+            if (!fs.existsSync(fp)) { res.writeHead(404); res.end(); return; }
+            res.writeHead(200, { "Content-Type": MIME[path.extname(fp)] || "application/octet-stream" });
+            fs.createReadStream(fp).pipe(res);
+          });
+          await new Promise(r => server.listen(0, "127.0.0.1", r));
+          const url = `http://127.0.0.1:${server.address().port}/`;
+          const browser = await chromium.launch({
+            headless: true,
+            args: ["--use-angle=swiftshader","--enable-unsafe-swiftshader","--ignore-gpu-blocklist","--no-sandbox","--disable-dev-shm-usage"]
+          });
+          const page = await browser.newPage({ viewport: { width: 1080, height: 1920 } });
+          await page.goto(url, { waitUntil: "networkidle", timeout: 60000 });
+          await page.waitForFunction(() => window.ready === true, { timeout: 60000 });
+          for (let i = 0; i < frames.length; i++) {
+            const f = frames[i];
+            const dataUrl = await page.evaluate((idx) => {
+              window.renderFrame(idx);
+              return document.querySelector("canvas").toDataURL("image/jpeg", 0.93);
+            }, f);
+            fs.writeFileSync(path.join(outDir, `f${String(f).padStart(4,"0")}.jpg`), Buffer.from(dataUrl.split(",")[1], "base64"));
+            if ((i+1) % 30 === 0 || i === frames.length - 1 || stills) console.log(`[${i+1}/${frames.length}] f=${f}`);
+          }
+          await browser.close();
+          server.close();
+          EOF
+
+          cat << 'EOF' > tools/finish.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+          TITLE="${1:-perang-babi-short}"
+          mkdir -p out
+          ffmpeg -y -framerate 30 -i frames/f%04d.jpg -i work/mix.wav \
+            -af "loudnorm=I=-14:TP=-1.0:LRA=11:linear=true" \
+            -c:v libx264 -preset medium -crf 17 -pix_fmt yuv420p \
+            -c:a aac -b:a 192k -shortest "out/${TITLE}.mp4"
+          python3 tools/sheet.py frames out/qa_sheet.jpg
+          EOF
+          chmod +x tools/finish.sh
+
+          cat << 'EOF' > web/index.html
+          <!DOCTYPE html><html lang="id"><head><meta charset="utf-8" />
+          <style>html,body{margin:0;padding:0;width:1080px;height:1920px;overflow:hidden;background:#87c4e8}canvas{display:block;width:1080px;height:1920px}</style>
+          <script type="importmap">{"imports":{"three":"/vendor/three/three.module.js"}}</script>
+          </head><body><script type="module" src="./main.js"></script></body></html>
+          EOF
+
+          cat << 'EOF' > web/paint.js
+          import * as THREE from "three";
+          function mk(w, h, fn, clamp=false) {
+            const c = document.createElement("canvas"); c.width = w; c.height = h;
+            fn(c.getContext("2d"), w, h);
+            const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+            t.wrapS = t.wrapT = clamp ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
+            return t;
+          }
+          export function createTextures() {
+            const grass = mk(256,256,(ctx,w,h)=>{ctx.fillStyle="#6ca852";ctx.fillRect(0,0,w,h);for(let i=0;i<360;i++){ctx.fillStyle=i%2?"#5a9342":"#7cb861";ctx.fillRect((i*73)%w,(i*139)%h,5,12);}}); grass.repeat.set(8,8);
+            const soil = mk(256,256,(ctx,w,h)=>{ctx.fillStyle="#6e472b";ctx.fillRect(0,0,w,h);for(let y=0;y<h;y+=32){ctx.fillStyle="#54331d";ctx.fillRect(0,y,w,10);ctx.fillStyle="#855736";ctx.fillRect(0,y+10,w,8);}}); soil.repeat.set(4,4);
+            const wood = mk(256,256,(ctx,w,h)=>{ctx.fillStyle="#9c6b43";ctx.fillRect(0,0,w,h);for(let y=0;y<h;y+=42){ctx.fillStyle="#3f2718";ctx.fillRect(0,y,w,4);ctx.fillStyle=y%84?"#8f603a":"#aa764c";ctx.fillRect(0,y+4,w,38);}});
+            const water = mk(256,256,(ctx,w,h)=>{ctx.fillStyle="#2d7fb0";ctx.fillRect(0,0,w,h);ctx.strokeStyle="#6ec0eb";ctx.lineWidth=4;for(let y=16;y<h;y+=36){ctx.beginPath();for(let x=0;x<=w;x+=32)ctx.lineTo(x,y+Math.sin(x/w*Math.PI*2)*5);ctx.stroke();}}); water.repeat.set(8,8);
+            const sign = (txt, sub, fg, bg) => mk(512,256,(ctx,w,h)=>{ctx.fillStyle=bg;ctx.fillRect(0,0,w,h);ctx.strokeStyle="#2d142c";ctx.lineWidth=14;ctx.strokeRect(10,10,w-20,h-20);ctx.fillStyle=fg;ctx.font="bold 72px sans-serif";ctx.textAlign="center";ctx.fillText(txt,w/2,126);if(sub){ctx.font="bold 36px sans-serif";ctx.fillStyle="#2d142c";ctx.fillText(sub,w/2,192);}},true);
+            const gravePig = mk(320,420,(ctx,w,h)=>{ctx.fillStyle="#a9adb3";ctx.fillRect(0,0,w,h);ctx.strokeStyle="#2d142c";ctx.lineWidth=14;ctx.strokeRect(10,10,w-20,h-20);ctx.fillStyle="#2d142c";ctx.font="bold 54px sans-serif";ctx.textAlign="center";ctx.fillText("R.I.P.",w/2,108);ctx.fillStyle="#3a2e38";ctx.beginPath();ctx.arc(w/2,210,52,0,Math.PI*2);ctx.fill();ctx.fillStyle="#e8a2b2";ctx.beginPath();ctx.ellipse(w/2,224,28,18,0,0,Math.PI*2);ctx.fill();ctx.fillStyle="#2d142c";ctx.font="bold 34px sans-serif";ctx.fillText("SI BABI",w/2,326);ctx.fillText("1859",w/2,368);},true);
+            const flagUS = mk(256,160,(ctx,w,h)=>{for(let i=0;i<7;i++){ctx.fillStyle=i%2===0?"#c83232":"#f7f4eb";ctx.fillRect(0,i*h/7,w,h/7+1);}ctx.fillStyle="#1f3e7a";ctx.fillRect(0,0,w*0.45,h*0.56);},true);
+            const flagUK = mk(256,160,(ctx,w,h)=>{ctx.fillStyle="#1d3d7a";ctx.fillRect(0,0,w,h);ctx.strokeStyle="#fff";ctx.lineWidth=28;ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(w,h);ctx.moveTo(w,0);ctx.lineTo(0,h);ctx.stroke();ctx.fillStyle="#fff";ctx.fillRect(0,h/2-22,w,44);ctx.fillRect(w/2-22,0,44,h);ctx.fillStyle="#c83232";ctx.fillRect(0,h/2-12,w,24);ctx.fillRect(w/2-12,0,24,h);},true);
+            const mapSign = mk(512,320,(ctx,w,h)=>{ctx.fillStyle="#6bb5d8";ctx.fillRect(0,0,w,h);ctx.strokeStyle="#2d142c";ctx.lineWidth=14;ctx.strokeRect(8,8,w-16,h-16);ctx.fillStyle="#76b05c";ctx.beginPath();ctx.ellipse(256,160,120,74,-0.2,0,Math.PI*2);ctx.fill();ctx.stroke();ctx.strokeStyle="#d12a22";ctx.lineWidth=10;ctx.setLineDash([18,12]);ctx.beginPath();ctx.moveTo(256,40);ctx.lineTo(256,280);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle="#2d142c";ctx.font="bold 34px sans-serif";ctx.textAlign="center";ctx.fillText("US",190,170);ctx.fillText("UK",322,170);},true);
+            const cloud = mk(256,128,(ctx)=>{ctx.fillStyle="rgba(255,253,246,0.92)";ctx.beginPath();ctx.arc(82,74,34,0,Math.PI*2);ctx.arc(128,56,44,0,Math.PI*2);ctx.arc(178,76,32,0,Math.PI*2);ctx.fill();},true);
+            return { grass, soil, wood, water, signBorder: sign("SAN JUAN", "AS ?? INGGRIS", "#b5332a", "#f4e7c5"), signPrice10: sign("$10", "", "#2a7b3b", "#fff5d6"), signPrice100: sign("$100!", "", "#c02920", "#ffe6e1"), gravePig, flagUS, flagUK, mapSign, cloud };
+          }
+          EOF
+
+          cat << 'EOF' > web/toon.js
+          const INK = "#2d142c";
+          export function drawCharacterCard(ctx, type, opts = {}) {
+            const w = ctx.canvas.width, h = ctx.canvas.height;
+            ctx.clearRect(0, 0, w, h); ctx.save(); ctx.lineJoin = "round"; ctx.lineCap = "round";
+            ctx.translat
