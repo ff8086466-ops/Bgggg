@@ -1,0 +1,174 @@
+name: Render Cartoon Short
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Render mode (stills = fast preview contact sheet, full = complete MP4 video)"
+        required: true
+        default: "full"
+        type: choice
+        options:
+          - stills
+          - full
+      title:
+        description: "Output MP4 filename (without extension)"
+        required: false
+        default: "perang-babi-short"
+        type: string
+
+jobs:
+  prepare-audio:
+    name: Timing & Audio Mix
+    runs-on: ubuntu-latest
+    outputs:
+      total_frames: ${{ steps.timing.outputs.total_frames }}
+      duration: ${{ steps.timing.outputs.duration }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg & Python deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -r requirements.txt
+
+      - name: Compute timing & phrases
+        id: timing
+        run: |
+          python3 tools/timing.py voice/perang_babi_voiceover.wav script.txt --out work
+          TOTAL=$(python3 -c "import json; d=json.load(open('work/phrases.json')); print(d['total_frames'])")
+          DUR=$(python3 -c "import json; d=json.load(open('work/phrases.json')); print(f\"{d['duration']:.2f}\")")
+          echo "total_frames=$TOTAL" >> $GITHUB_OUTPUT
+          echo "duration=$DUR" >> $GITHUB_OUTPUT
+          echo "Total frames: $TOTAL (${DUR}s)"
+
+      - name: Synthesize music & SFX stems
+        run: python3 tools/audio.py work/phrases.json --out work
+
+      - name: Mix audio (music -6.0 dB gated RMS vs voice)
+        run: python3 tools/mix.py voice/perang_babi_voiceover.wav work/music.wav work/sfx.wav --out work/mix.wav
+
+      - name: Upload audio & timing artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: work-audio
+          path: |
+            work/phrases.json
+            work/music.wav
+            work/sfx.wav
+            work/mix.wav
+
+  render-stills:
+    name: Render Preview Contact Sheet
+    needs: prepare-audio
+    if: ${{ github.event.inputs.mode == 'stills' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: work-audio
+          path: work
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          npm ci || npm install
+          npx playwright install chromium
+          npx playwright install-deps chromium
+          pip install -r requirements.txt
+      - name: Render keyframe stills
+        run: node tools/render.mjs --out stills --stills
+      - name: Build contact sheet
+        run: python3 tools/sheet.py stills out/stills_sheet.jpg
+      - name: Upload preview sheet
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-stills-sheet
+          path: out/stills_sheet.jpg
+
+  render-chunks:
+    name: Render Frames (Shard ${{ matrix.shard }}/4)
+    needs: prepare-audio
+    if: ${{ github.event.inputs.mode != 'stills' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: work-audio
+          path: work
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Node & Chromium dependencies
+        run: |
+          npm ci || npm install
+          npx playwright install chromium
+          npx playwright install-deps chromium
+      - name: Render shard frames
+        env:
+          TOTAL: ${{ needs.prepare-audio.outputs.total_frames }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: "4"
+        run: |
+          START=$(( TOTAL * SHARD / SHARDS ))
+          END=$(( TOTAL * (SHARD + 1) / SHARDS - 1 ))
+          echo "Rendering shard $SHARD: frames $START..$END (of $TOTAL)"
+          node tools/render.mjs --out frames --range "${START}-${END}"
+      - name: Upload frame shard
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-shard-${{ matrix.shard }}
+          path: frames/*.jpg
+          retention-days: 1
+
+  encode-video:
+    name: Assemble & Encode Final MP4
+    needs: [prepare-audio, render-chunks]
+    if: ${{ github.event.inputs.mode != 'stills' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: work-audio
+          path: work
+      - name: Download all frame shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: frames-shard-*
+          merge-multiple: true
+          path: frames
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install ffmpeg & Python deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -r requirements.txt
+      - name: Encode MP4 & generate QA contact sheet
+        run: bash tools/finish.sh "${{ github.event.inputs.title || 'perang-babi-short' }}"
+      - name: Upload final MP4 & QA sheet
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-video
+          path: |
+            out/*.mp4
+            out/qa_sheet.jpg
